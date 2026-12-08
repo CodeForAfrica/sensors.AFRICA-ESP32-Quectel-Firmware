@@ -152,7 +152,7 @@ namespace gsm
                at_.sendCommand("AT&W", "OK");
     }
 
-    bool QuectelModem::initialize()
+    bool QuectelModem::initialize(char *simPin)
     {
         logger_.println("Initializing GSM with software reset...");
 
@@ -176,6 +176,15 @@ namespace gsm
             logger_.println(state_.initError);
             return false;
         }
+
+        if (simPin != nullptr)
+        {
+            strncpy(state_.simPin, simPin, sizeof(state_.simPin) - 1);
+            state_.simPin[sizeof(state_.simPin) - 1] = '\0';
+        }
+
+        if (!setupSimPin())
+            return false;
 
         if (!isSimCcidValid())
         {
@@ -219,17 +228,41 @@ namespace gsm
         return registered;
     }
 
-    void QuectelModem::setupSimPin()
+    bool QuectelModem::setupSimPin()
     {
         if (at_.sendCommand("AT+CPIN?", "+CPIN: READY", 3000))
         {
             logger_.println("SIM PIN READY");
             state_.simPinSet = true;
-            return;
+            return true;
+        }
+        if (at_.sendCommand("AT+CPIN?", "+CPIN: SIM PIN", 3000))
+        {
+            logger_.println("SIM PIN REQUIRED");
+            if (state_.simPin != nullptr && strlen(state_.simPin) > 0)
+            {
+                char command[20];
+                snprintf(command, sizeof(command), "AT+CPIN=%s", state_.simPin);
+                if (!at_.sendCommand(command, "OK", 5000))
+                {
+                    state_.initError = "Failed to set SIM PIN";
+                    logger_.println(state_.initError);
+                    state_.connected = false;
+                    state_.simPinSet = false;
+                    return false;
+                }
+                else
+                {
+                    logger_.println("SIM PIN SET SUCCESSFULLY");
+                    state_.simPinSet = true;
+                    return true;
+                }
+            }
         }
 
-        logger_.println("SIM PIN NOT SET");
+        logger_.println("SIM PIN STATUS UNKNOWN");
         state_.simPinSet = false;
+        return false;
     }
 
     bool QuectelModem::isSimCcidValid()
