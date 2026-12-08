@@ -6,7 +6,8 @@
 .vscode
 .DS_Store
 
-test
+tmp
+_local
 
 #  Ignore the generated CA bundle header file
 src/utils/*ca_bundle.h
