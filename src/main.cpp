@@ -25,7 +25,7 @@
  * - TimeLib
  * - PMserial
  * - SD_handler
- * - GSM_handler
+ * - gsm::QuectelModem and gsm::GsmMqttClient
  * - dhtnew : https://github.com/RobTillaart/DHTNew
  *
  * @hardware
@@ -48,7 +48,9 @@
 #include "helpers.h"
 #include "PMserial.h"
 #include "utils/SD_handler.h"
-#include "utils/GSM_handler.h"
+#include "utils/gsm/AtClient.h"
+#include "utils/gsm/QuectelModem.h"
+#include "utils/gsm/GsmMqttClient.h"
 #include <TimeLib.h>
 #include <ESP32Time.h>
 #include <ArduinoJson.h>
@@ -60,6 +62,41 @@
 #include "utils/mqtt_wifi.h"
 #include "utils/homeassistant.h"
 #include "utils/mozilla_ca_bundle.h"
+
+namespace
+{
+    gsm::SerialConfig makeGsmSerialConfig()
+    {
+        gsm::SerialConfig config;
+#ifdef QUECTEL_PWR_KEY
+        config.powerKeyPin = QUECTEL_PWR_KEY;
+#endif
+#ifdef GSM_RST_PIN
+        config.resetPin = GSM_RST_PIN;
+        // Board-tested MCU waveform; the modem-side RESET_N polarity differs.
+        config.resetSequence = gsm::ResetSequence::LowHighLow;
+#endif
+#ifdef MCU_RXD
+        config.rxPin = MCU_RXD;
+#endif
+#ifdef MCU_TXD
+        config.txPin = MCU_TXD;
+#endif
+#ifdef GSM_DEBUG
+        config.debugEnabled = GSM_DEBUG;
+#endif
+        return config;
+    }
+
+    // One modem channel, owned by this translation unit and used from setup()/loop().
+    // Construction order keeps each dependency alive for all of its consumers.
+    HardwareSerial modemSerial(2);
+    gsm::AtClient modemAt(modemSerial, Serial);
+    gsm::QuectelModem modem(modemAt, Serial, makeGsmSerialConfig());
+    gsm::GsmMqttClient gsmMqtt(modemAt, Serial, modem.failures());
+    gsm::RuntimeInfo gsmRuntimeInfo;
+    bool gsmMqttSubscriptionReady = false; // Configuration topic on MQTT_CLIENT_ID.
+} // namespace
 
 size_t max_wifi_hotspots_size = sizeof(struct_wifiInfo) * 20;
 struct struct_wifiInfo *wifiInfo = (struct_wifiInfo *)malloc(max_wifi_hotspots_size);
@@ -134,7 +171,6 @@ struct LOGGER
     int log_count = 0;
 } JSON_PAYLOAD_LOGGER, CSV_PAYLOAD_LOGGER;
 
-struct GSMRuntimeInfo GSMRuntimeInfo;
 JsonDocument gsm_info;
 JsonDocument device_info;
 struct DeviceConfigState DeviceConfigState;
@@ -451,7 +487,7 @@ void loop()
 
         if (DeviceConfigState.gsmConnected && DeviceConfigState.gsmInternetAvailable)
         {
-            GSM_sleep();
+            modem.sleep();
         }
 
         starttime = millis();
@@ -494,7 +530,7 @@ void loop()
             }
 
             // Update telemetry tracking
-            if (is_boot_telemetry && telemetry_sent)
+            if (is_boot_telemetry && telemetry_sent && !boot_telemetry_sent)
             {
                 boot_telemetry_sent = true;
                 Serial.println("Boot telemetry sent successfully");
@@ -1034,7 +1070,7 @@ bool sendDataViaWiFi(const char *data, const int _pin, const char *url)
 **/
 bool sendDataViaGSM(const char *data, const int _pin, const char *url)
 {
-    if (!gsm_capable || !GPRS_CONNECTED)
+    if (!gsm_capable || !DeviceConfigState.gsmInternetAvailable || !modem.state().gprsConnected)
     {
         Serial.println("GSM not capable or GPRS not connected");
         return false;
@@ -1044,8 +1080,6 @@ bool sendDataViaGSM(const char *data, const int _pin, const char *url)
     itoa(_pin, pin, 10);
 
 #ifdef QUECTEL
-    int statuscode = 0;
-
     char http_headers[3][256] = {};
     strcat(http_headers[0], "X-PIN: ");
     strcat(http_headers[0], pin);
@@ -1055,7 +1089,7 @@ bool sendDataViaGSM(const char *data, const int _pin, const char *url)
     strcat(http_headers[1], esp_chipid);
     strcat(http_headers[2], "Content-Type: application/json");
 
-    QUECTEL_POST(url, http_headers, 3, data, strlen(data), statuscode);
+    const int statuscode = modem.post(url, http_headers, 3, data, strlen(data));
 
     if (statuscode == 200 || statuscode == 201)
     {
@@ -1566,14 +1600,13 @@ JsonDocument getCurrentSensorData()
 void captureGSMInfo()
 {
     // ToDo: Reduce memory footprint by moving global gsm_info doc to  scoped local variable asyncwebserver
-    gsm_info["Network Name"] = GSMRuntimeInfo.operator_name = getNetworkName();
-    // gsm_info["Network Band"] = GSMRuntimeInfo.network_band = getNetworkBand();
-    gsm_info["Signal Strength"] = GSMRuntimeInfo.signal_strength = getSignalStrength();
-    strcpy(GSMRuntimeInfo.sim_ccid, SIM_CCID);
-    gsm_info["SIM ICCID"] = GSMRuntimeInfo.sim_ccid;
-    gsm_info["Model ID"] = GSMRuntimeInfo.model_id = getModelID();
-    gsm_info["Firmware Version"] = GSMRuntimeInfo.firmware_version = getFirwmareVersion();
-    gsm_info["IMEI"] = GSMRuntimeInfo.imei = getIMEI();
+    gsm_info["Network Name"] = gsmRuntimeInfo.operatorName = modem.networkName();
+    gsm_info["Signal Strength"] = gsmRuntimeInfo.signalStrength = modem.signalStrength();
+    strcpy(gsmRuntimeInfo.simCcid, modem.state().simCcid);
+    gsm_info["SIM ICCID"] = gsmRuntimeInfo.simCcid;
+    gsm_info["Model ID"] = gsmRuntimeInfo.modelId = modem.modelId();
+    gsm_info["Firmware Version"] = gsmRuntimeInfo.firmwareVersion = modem.firmwareVersion();
+    gsm_info["IMEI"] = gsmRuntimeInfo.imei = modem.imei();
 }
 
 void configDeviceFromWiFiConn()
@@ -1618,27 +1651,34 @@ void captureWiFiInfo()
 void initializeAndConfigGSM()
 {
     DeviceConfigState.state = ConfigurationState::CONFIG_GSM;
-    DeviceConfigState.gsmConnected = GSM_Serial_begin();
+    DeviceConfigState.gsmInternetAvailable = false;
+    CommsManagerState.gsmOnline = false;
+    CommsManagerState.allCommsUnavailable = !CommsManagerState.wifiOnline;
+    CommsManagerState.mqttConnectionInitialized = mqttClient.connected();
+    gsmMqttSubscriptionReady = false;
 
+    // The UART is shared with modemAt. initialize() owns software reset and
+    // hardware recovery, including when this initial AT probe fails.
+    if (!modem.beginSerial(modemSerial))
+        Serial.println("Initial modem communication unavailable; attempting recovery");
+
+    DeviceConfigState.gsmConnected = modem.initialize();
     if (!DeviceConfigState.gsmConnected)
         return;
-    DeviceConfigState.gsmConnected = GSM_init();
-    if (!DeviceConfigState.gsmConnected)
-        return;
 
-    // Check if CA certificate is present in the filesytem
-    if (!GsmFileCheck(MOZILLA_PEM_FILENAME))
+    // Store the CA certificate in the modem's UFS.
+    if (!modem.fileSystem().exists(MOZILLA_PEM_FILENAME))
     {
         Serial.print("Writing modem file: ");
         Serial.println(MOZILLA_PEM_FILENAME);
 
-        if (!GsmWriteFile(MOZILLA_PEM_FILENAME, MOZILLA_CA_BUNDLE))
+        if (!modem.fileSystem().writeText(MOZILLA_PEM_FILENAME, MOZILLA_CA_BUNDLE))
         {
             Serial.println("Failed to write to file");
         }
         else
         {
-            if (!setCACert(MOZILLA_PEM_FILENAME))
+            if (!modem.setCaCertificate(MOZILLA_PEM_FILENAME))
             {
                 Serial.println("Failed to set CA certificate for secure connections");
             }
@@ -1646,21 +1686,25 @@ void initializeAndConfigGSM()
     }
     else
     {
-        if (!setCACert(MOZILLA_PEM_FILENAME))
+        if (!modem.setCaCertificate(MOZILLA_PEM_FILENAME))
         {
             Serial.println("Failed to set CA certificate for secure connections");
         }
     }
 
-    // GSM initialization successful
-    GSM_CONNECTED = true; // TODO: Refactor to remove global variable and use state struct instead
+    if (!modemAt.synchronized())
+    {
+        Serial.println("Modem file transfer lost synchronization; retry GSM initialization");
+        DeviceConfigState.gsmConnected = false;
+        return;
+    }
 
-    NetMode modes[] = {NetMode::AUTO, NetMode::_2G, NetMode::_4G};
+    const gsm::NetworkMode modes[] = {gsm::NetworkMode::Auto, gsm::NetworkMode::G2, gsm::NetworkMode::G4};
     bool network_registered = false;
 
     for (auto mode : modes)
     {
-        if (setNetworkMode(mode) && register_to_network())
+        if (modem.setNetworkMode(mode) && modem.registerToNetwork())
         {
             network_registered = true;
             break;
@@ -1674,14 +1718,14 @@ void initializeAndConfigGSM()
     }
 
     // GPRS initialization
-    DeviceConfigState.gsmInternetAvailable = GPRS_init();
+    DeviceConfigState.gsmInternetAvailable = modem.initializeGprs();
     CommsManagerState.gsmOnline = DeviceConfigState.gsmInternetAvailable;
-    CommsManagerState.allCommsUnavailable = !DeviceConfigState.gsmInternetAvailable;
+    CommsManagerState.allCommsUnavailable = !(CommsManagerState.wifiOnline || CommsManagerState.gsmOnline);
 
     // Fetch network time and update RTC
     if (!DeviceConfigState.timeSet)
     {
-        if (getNetworkTime(time_buff))
+        if (modem.getNetworkTime(time_buff, sizeof(time_buff)))
         {
             // Update RTC time and calendar
             Serial.println("GSM Network Time: " + String(time_buff));
@@ -1695,15 +1739,18 @@ void initializeAndConfigGSM()
             Serial.println("Failed to fetch time from network");
         }
     }
-    if (DeviceConfigState.gsmInternetAvailable && DeviceConfigState.isMQTTConfigured && !CommsManagerState.mqttConnectionInitialized)
+    if (DeviceConfigState.gsmInternetAvailable && DeviceConfigState.isMQTTConfigured)
     {
-        MQTT_configure(MQTT_CLIENT_ID, 1, 1);
-        CommsManagerState.mqttConnectionInitialized = MQTT_open(MQTT_CLIENT_ID, MQTT_BROKER, MQTT_PORT);
-        MQTT_connect(MQTT_CLIENT_ID, esp_chipid, MQTT_USERNAME, MQTT_PASSWORD);
-        MQTT_subscribe(MQTT_CLIENT_ID, 1, MQTT_SUBSCRIBE_TOPIC, 0);
+        // initialize() reset the modem, so any previous GSM MQTT session is gone.
+        const bool mqttReady = gsmMqtt.configure(MQTT_CLIENT_ID, 1, 1) &&
+                               gsmMqtt.open(MQTT_CLIENT_ID, MQTT_BROKER, MQTT_PORT) &&
+                               gsmMqtt.connect(MQTT_CLIENT_ID, esp_chipid, MQTT_USERNAME, MQTT_PASSWORD) &&
+                               gsmMqtt.subscribe(MQTT_CLIENT_ID, 1, MQTT_SUBSCRIBE_TOPIC, 0);
+        gsmMqttSubscriptionReady = mqttReady;
+        CommsManagerState.mqttConnectionInitialized = mqttClient.connected() || mqttReady;
     }
     captureGSMInfo();
-    GSM_sleep();
+    modem.sleep();
 }
 
 void loadInitialConfigs()
@@ -1728,8 +1775,8 @@ void loadInitialConfigs()
     strncpy(DeviceConfig.wifi_sta_pwd, WIFI_STA_PWD, sizeof(DeviceConfig.wifi_sta_pwd) - 1);
     DeviceConfig.wifi_sta_pwd[sizeof(DeviceConfig.wifi_sta_pwd) - 1] = '\0';
 #endif
-#if defined(SIM_PIN)
-    strncpy(DeviceConfig.sim_pin, SIM_PIN, sizeof(DeviceConfig.sim_pin) - 1);
+#if defined(GSM_PIN)
+    strncpy(DeviceConfig.sim_pin, GSM_PIN, sizeof(DeviceConfig.sim_pin) - 1);
     DeviceConfig.sim_pin[sizeof(DeviceConfig.sim_pin) - 1] = '\0';
 #endif
 
@@ -1848,9 +1895,9 @@ bool pingServer(const char *server, uint16_t port, uint16_t timeout_ms)
     }
 
     // Try GSM if WiFi failed and GSM is available
-    if (DeviceConfig.useGSM && DeviceConfigState.gsmConnected && GPRS_CONNECTED)
+    if (DeviceConfig.useGSM && DeviceConfigState.gsmConnected && modem.state().gprsConnected)
     {
-        bool ping_success = pingIP(server);
+        bool ping_success = modem.pingIp(server);
 
         if (ping_success)
             return true;
@@ -2229,14 +2276,14 @@ bool buildMQTTTelemetryPayload(char *mqtt_payload, size_t payload_size)
         if (gsm_capable && DeviceConfigState.gsmConnected)
         {
             JsonObject gsm = telemetry_doc["gsm"].to<JsonObject>();
-            gsm["connected"] = GPRS_CONNECTED;
-            gsm["network_name"] = GSMRuntimeInfo.operator_name;
-            gsm["signal_strength"] = GSMRuntimeInfo.signal_strength;
-            gsm["imei"] = GSMRuntimeInfo.imei;
-            gsm["model"] = GSMRuntimeInfo.model_id;
-            gsm["firmware"] = GSMRuntimeInfo.firmware_version;
-            gsm["sim_ccid"] = GSMRuntimeInfo.sim_ccid;
-            gsm["battery_status"] = getBatteryStatus();
+            gsm["connected"] = modem.state().gprsConnected;
+            gsm["network_name"] = gsmRuntimeInfo.operatorName;
+            gsm["signal_strength"] = gsmRuntimeInfo.signalStrength;
+            gsm["imei"] = gsmRuntimeInfo.imei;
+            gsm["model"] = gsmRuntimeInfo.modelId;
+            gsm["firmware"] = gsmRuntimeInfo.firmwareVersion;
+            gsm["sim_ccid"] = gsmRuntimeInfo.simCcid;
+            gsm["battery_status"] = modem.batteryStatus();
         }
 
         // WiFi Information
@@ -2305,33 +2352,32 @@ bool sendGsmMQTTTelemetry(const char *broker, uint16_t port, uint8_t client_id, 
                           const char *username = nullptr, const char *password = nullptr)
 {
     // Check if GPRS is available (required for MQTT over GSM)
-    if (!CommsManagerState.gsmOnline)
+    if (!CommsManagerState.gsmOnline || !modem.state().gprsConnected)
     {
         Serial.println("sendMQTTTelemetry: GPRS not connected - cannot send telemetry");
         return false;
     }
-    bool isBrokerConnected = MQTT_isBrokerConnected(client_id);
-    bool isClientConneted = MQTT_isClientConnected(client_id);
-    // Open broker connection
-    if (!isBrokerConnected)
+    const gsm::MqttConnectionStatus status = gsmMqtt.status(client_id);
+    if (status == gsm::MqttConnectionStatus::Disconnected)
     {
         Serial.println("sendMQTTTelemetry: Opening MQTT broker connection...");
-        if (!MQTT_open(client_id, broker, port))
+        if (!gsmMqtt.configure(client_id, 1, 1) || !gsmMqtt.open(client_id, broker, port))
         {
             Serial.print("sendMQTTTelemetry: Failed to open MQTT broker - Error: ");
-            Serial.println(MQTT_INIT_ERROR);
+            Serial.println(modem.failures().mqttInitError);
             return false;
         }
-        MQTT_connect(MQTT_CLIENT_ID, esp_chipid, MQTT_USERNAME, MQTT_PASSWORD);
-        MQTT_isBrokerConnected(client_id);
     }
-    else if (!isClientConneted)
+    // BrokerOpen still requires MQTT authentication; do not reopen the transport.
+    if (status != gsm::MqttConnectionStatus::Connected)
     {
+        if (client_id == MQTT_CLIENT_ID)
+            gsmMqttSubscriptionReady = false;
         Serial.println("sendMQTTTelemetry: Connecting MQTT client...");
-        if (!MQTT_connect(client_id, esp_chipid, username, password))
+        if (!gsmMqtt.connect(client_id, esp_chipid, username, password))
         {
             Serial.print("sendMQTTTelemetry: Failed to connect MQTT client - Error: ");
-            Serial.println(MQTT_INIT_ERROR);
+            Serial.println(modem.failures().mqttInitError);
             return false;
         }
     }
@@ -2352,7 +2398,7 @@ bool sendGsmMQTTTelemetry(const char *broker, uint16_t port, uint8_t client_id, 
     Serial.print("sendMQTTTelemetry: Publishing to topic: ");
     Serial.println(topic);
 
-    if (!MQTT_publish(client_id, 1, topic, mqtt_payload, 1, 0))
+    if (!gsmMqtt.publish(client_id, 1, topic, mqtt_payload, 1, 0))
     {
         Serial.println("sendMQTTTelemetry: Failed to publish telemetry");
         return false;
@@ -2378,11 +2424,13 @@ bool initAndSendMQTTTelemetry(const char *broker, uint16_t port, const char *top
 {
     bool result = sendGsmMQTTTelemetry(broker, port, client_id, topic, username, password);
 
-    if (disconnect_after && MQTT_isBrokerConnected(client_id))
+    if (disconnect_after && gsmMqtt.isBrokerConnected(client_id))
     {
         delay(500);
         Serial.println("initAndSendMQTTTelemetry: Disconnecting MQTT...");
-        MQTT_disconnect(client_id);
+        gsmMqtt.disconnect(client_id);
+        if (client_id == MQTT_CLIENT_ID)
+            gsmMqttSubscriptionReady = false;
     }
 
     return result;
@@ -2444,26 +2492,26 @@ void buildDeviceInfoJSON()
         device_info.clear();
 
         // Add GSM configuration if GSM is capable and has valid data
-        if (gsm_capable && (GSMRuntimeInfo.operator_name.length() > 0 ||
-                            GSMRuntimeInfo.imei.length() > 0 ||
-                            GSMRuntimeInfo.sim_ccid[0] != '\0'))
+        if (gsm_capable && (gsmRuntimeInfo.operatorName.length() > 0 ||
+                            gsmRuntimeInfo.imei.length() > 0 ||
+                            gsmRuntimeInfo.simCcid[0] != '\0'))
         {
             JsonObject gsm = device_info["GSM"].to<JsonObject>();
 
-            if (GSMRuntimeInfo.operator_name.length() > 0)
-                gsm["Operator Name"] = GSMRuntimeInfo.operator_name;
-            if (GSMRuntimeInfo.signal_strength > 0)
-                gsm["Signal Strength"] = GSMRuntimeInfo.signal_strength;
-            if (GSMRuntimeInfo.network_technology[0] != '\0')
-                gsm["Network Technology"] = GSMRuntimeInfo.network_technology;
-            if (GSMRuntimeInfo.imei.length() > 0)
-                gsm["IMEI"] = GSMRuntimeInfo.imei;
-            if (GSMRuntimeInfo.model_id.length() > 0)
-                gsm["Model"] = GSMRuntimeInfo.model_id;
-            if (GSMRuntimeInfo.firmware_version.length() > 0)
-                gsm["Firmware"] = GSMRuntimeInfo.firmware_version;
-            if (GSMRuntimeInfo.sim_ccid[0] != '\0')
-                gsm["SIM CCID"] = GSMRuntimeInfo.sim_ccid;
+            if (gsmRuntimeInfo.operatorName.length() > 0)
+                gsm["Operator Name"] = gsmRuntimeInfo.operatorName;
+            if (gsmRuntimeInfo.signalStrength > 0)
+                gsm["Signal Strength"] = gsmRuntimeInfo.signalStrength;
+            if (gsmRuntimeInfo.networkTechnology[0] != '\0')
+                gsm["Network Technology"] = gsmRuntimeInfo.networkTechnology;
+            if (gsmRuntimeInfo.imei.length() > 0)
+                gsm["IMEI"] = gsmRuntimeInfo.imei;
+            if (gsmRuntimeInfo.modelId.length() > 0)
+                gsm["Model"] = gsmRuntimeInfo.modelId;
+            if (gsmRuntimeInfo.firmwareVersion.length() > 0)
+                gsm["Firmware"] = gsmRuntimeInfo.firmwareVersion;
+            if (gsmRuntimeInfo.simCcid[0] != '\0')
+                gsm["SIM CCID"] = gsmRuntimeInfo.simCcid;
         }
 
         // Add WiFi configuration if WiFi is connected and has valid data
@@ -2523,33 +2571,43 @@ void checkIncomingMQTTMessages()
 
     else if (CommsManagerState.preferredComm == CommsManagerState::GSM && CommsManagerState.gsmOnline)
     {
-        if (!MQTT_isBrokerConnected(MQTT_CLIENT_ID))
+        const gsm::MqttConnectionStatus status = gsmMqtt.status(MQTT_CLIENT_ID);
+        if (status != gsm::MqttConnectionStatus::Connected)
+            gsmMqttSubscriptionReady = false;
+        if (status == gsm::MqttConnectionStatus::Disconnected)
         {
-            MQTT_configure(MQTT_CLIENT_ID, 1, 1);
-            if (!MQTT_open(MQTT_CLIENT_ID, MQTT_BROKER, MQTT_PORT))
+            if (!gsmMqtt.configure(MQTT_CLIENT_ID, 1, 1) ||
+                !gsmMqtt.open(MQTT_CLIENT_ID, MQTT_BROKER, MQTT_PORT))
             {
                 Serial.print("receiveMQTTTelemetry: Failed to open MQTT broker - Error: ");
-                Serial.println(MQTT_INIT_ERROR);
+                Serial.println(modem.failures().mqttInitError);
                 return;
             }
-            MQTT_connect(MQTT_CLIENT_ID, esp_chipid, MQTT_USERNAME, MQTT_PASSWORD);
-            MQTT_subscribe(MQTT_CLIENT_ID, 1, MQTT_SUBSCRIBE_TOPIC, 0);
         }
-        else if (!MQTT_isClientConnected(MQTT_CLIENT_ID))
+        if (status != gsm::MqttConnectionStatus::Connected)
         {
             Serial.println("receiveMQTTTelemetry: Connecting MQTT client...");
-            if (!MQTT_connect(MQTT_CLIENT_ID, esp_chipid, MQTT_USERNAME, MQTT_PASSWORD))
+            if (!gsmMqtt.connect(MQTT_CLIENT_ID, esp_chipid, MQTT_USERNAME, MQTT_PASSWORD))
             {
                 Serial.print("receiveMQTTTelemetry: Failed to connect MQTT client - Error: ");
-                Serial.println(MQTT_INIT_ERROR);
+                Serial.println(modem.failures().mqttInitError);
                 return;
             }
-            MQTT_subscribe(MQTT_CLIENT_ID, 1, MQTT_SUBSCRIBE_TOPIC, 0);
         }
 
-        if (MQTT_hasBufferedMessage(MQTT_CLIENT_ID))
+        if (!gsmMqttSubscriptionReady)
         {
-            CommsManagerState.message_received = MQTT_readBufferedMessage(MQTT_CLIENT_ID, incoming_topic_store, sizeof(incoming_topic_store), incoming_message_store, sizeof(incoming_message_store));
+            gsmMqttSubscriptionReady = gsmMqtt.subscribe(MQTT_CLIENT_ID, 1, MQTT_SUBSCRIBE_TOPIC, 0);
+            if (!gsmMqttSubscriptionReady)
+            {
+                Serial.println("receiveMQTTTelemetry: Failed to subscribe to configuration updates");
+                return;
+            }
+        }
+
+        if (gsmMqtt.hasBufferedMessage(MQTT_CLIENT_ID))
+        {
+            CommsManagerState.message_received = gsmMqtt.readBufferedMessage(MQTT_CLIENT_ID, incoming_topic_store, sizeof(incoming_topic_store), incoming_message_store, sizeof(incoming_message_store));
         }
     }
 }
