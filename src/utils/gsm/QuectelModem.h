@@ -27,7 +27,7 @@ namespace gsm
         QuectelFileSystem &fileSystem() { return fileSystem_; }
         bool initialize(char *simPin = nullptr);
         bool registerToNetwork();
-        void setupSimPin(char *simPin = nullptr);
+        bool setupSimPin();
         bool isSimCcidValid();
 
         bool initializeGprs();
