@@ -1662,7 +1662,7 @@ void initializeAndConfigGSM()
     if (!modem.beginSerial(modemSerial))
         Serial.println("Initial modem communication unavailable; attempting recovery");
 
-    DeviceConfigState.gsmConnected = modem.initialize();
+    DeviceConfigState.gsmConnected = modem.initialize(DeviceConfig.sim_pin);
     if (!DeviceConfigState.gsmConnected)
         return;
 

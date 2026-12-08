@@ -152,7 +152,7 @@ namespace gsm
                at_.sendCommand("AT&W", "OK");
     }
 
-    bool QuectelModem::initialize()
+    bool QuectelModem::initialize(char *simPin)
     {
         logger_.println("Initializing GSM with software reset...");
 
@@ -175,6 +175,19 @@ namespace gsm
             state_.connected = false;
             logger_.println(state_.initError);
             return false;
+        }
+
+        if (simPin != nullptr)
+        {
+
+            if (!state_.simPinSet)
+                return false;
+        }
+        if (!state_.simPinSet && strlen(state_.simPin) > 0)
+        {
+            setupSimPin(state_.simPin);
+            if (!state_.simPinSet)
+                return false;
         }
 
         if (!isSimCcidValid())
@@ -219,13 +232,41 @@ namespace gsm
         return registered;
     }
 
-    void QuectelModem::setupSimPin()
+    void QuectelModem::setupSimPin(char *simPin)
     {
         if (at_.sendCommand("AT+CPIN?", "+CPIN: READY", 3000))
         {
             logger_.println("SIM PIN READY");
             state_.simPinSet = true;
             return;
+        }
+        if (at_.sendCommand("AT+CPIN?", "+CPIN: SIM PIN", 3000))
+        {
+            logger_.println("SIM PIN REQUIRED");
+            state_.simPinSet = false;
+            if (simPin != nullptr)
+            {
+                char command[20];
+                snprintf(command, sizeof(command), "AT+CPIN=%s", simPin);
+                if (!at_.sendCommand(command, "OK", 5000))
+                {
+                    state_.initError = "Failed to set SIM PIN";
+                    logger_.println(state_.initError);
+                    state_.connected = false;
+                    return;
+                }
+                else
+                {
+                    logger_.println("SIM PIN SET SUCCESSFULLY");
+                    strcpy(state_.simPin, simPin);
+                    state_.simPinSet = true;
+                    return;
+                }
+            }
+        }
+        else
+        {
+            logger_.println("SIM PIN STATUS UNKNOWN");
         }
 
         logger_.println("SIM PIN NOT SET");
