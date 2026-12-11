@@ -141,9 +141,9 @@ static void connectWifi(const char *WLANSSID, const char *WLANPWD)
     WiFi.setPhyMode(WIFI_PHY_MODE_11N);
     delay(100);
 #endif
-    if (WiFi.getAutoConnect())
+    if (WiFi.getAutoReconnect())
     {
-        WiFi.setAutoConnect(false);
+        WiFi.setAutoReconnect(false);
     }
     if (!WiFi.getAutoReconnect())
     {
